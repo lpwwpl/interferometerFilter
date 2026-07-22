@@ -1,0 +1,21 @@
+核心算法验证（实际使用用户上传的三份 XYZ 数据）
+
+构建：
+  g++ -std=c++17 -O2 -Wall -Wextra -pedantic
+  CMake BUILD_QT_GUI=OFF 构建成功
+
+数据尺寸：
+  6018:   419 x 419
+  1003:   928 x 928
+  MyData: 971 x 971
+
+结果：
+  Reference narrow-band threshold: 2.58175 dB
+  1003 residual RMS: 0.0022255487 -> 0.0022157291
+  1003 residual PV:  0.035201528  -> 0.035170695
+  MyData residual RMS: 0.00040097923 -> 0.00039526410
+  MyData residual PV:  0.047109136   -> 0.047135989
+
+说明：
+  PV 不一定单调下降，因为处理目标是特定窄带规则成分，而不是整体低通或峰值裁剪。
+  应结合删除分量图、径向功率谱和 Zernike 复核结果。
