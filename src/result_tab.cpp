@@ -18,6 +18,7 @@
 #include <algorithm>
 #include <cmath>
 #include <limits>
+#include <utility>
 #include <vector>
 
 namespace {
@@ -83,6 +84,7 @@ ResultTab::ResultTab(QWidget* parent) : QWidget(parent) {
     removedModeCombo_->addItem(tr("删除分量：综合"), 0);
     removedModeCombo_->addItem(tr("删除分量：全局环"), 1);
     removedModeCombo_->addItem(tr("删除分量：局部周期/局部环"), 2);
+    removedModeCombo_->addItem(tr("删除分量：局部圆斑/脏点"), 3);
     auto* resetButton = new QPushButton(tr("重置视图"), this);
     metricsLabel_ = new QLabel(tr("尚未处理数据"), this);
     metricsLabel_->setTextInteractionFlags(Qt::TextSelectableByMouse);
@@ -121,6 +123,16 @@ ResultTab::ResultTab(QWidget* parent) : QWidget(parent) {
     for (SurfaceView* view : {beforeView_, afterView_, removedView_}) {
         connect(view, &SurfaceView::cursorInfoChanged, this, &ResultTab::statusMessage);
     }
+    connect(beforeView_, &SurfaceView::spotClicked,
+            this, &ResultTab::spotClicked);
+    beforeView_->setSpotMarkerEditedCallback(
+        [this](int index, double x, double y, double radius) {
+            if (spotMarkerEditedCallback_) spotMarkerEditedCallback_(index, x, y, radius);
+        });
+    beforeView_->setSpotMarkerRemovedCallback(
+        [this](int index) {
+            if (spotMarkerRemovedCallback_) spotMarkerRemovedCallback_(index);
+        });
 }
 
 void ResultTab::setResult(const ProcessingResultPtr& owner,
@@ -161,6 +173,23 @@ bool ResultTab::hasResult() const noexcept {
     return result_ != nullptr;
 }
 
+void ResultTab::setSpotSelectionEnabled(bool enabled) {
+    beforeView_->setSpotSelectionEnabled(enabled);
+}
+
+void ResultTab::setSpotMarkers(const std::vector<interferometer::SpotRegion>& markers) {
+    beforeView_->setSpotMarkers(markers);
+    afterView_->setSpotMarkers(markers);
+}
+
+void ResultTab::setSpotMarkerEditedCallback(SpotMarkerEditedCallback callback) {
+    spotMarkerEditedCallback_ = std::move(callback);
+}
+
+void ResultTab::setSpotMarkerRemovedCallback(SpotMarkerRemovedCallback callback) {
+    spotMarkerRemovedCallback_ = std::move(callback);
+}
+
 void ResultTab::refreshSurfaces() {
     if (!result_) return;
     const bool residual = residualCheckBox_->isChecked();
@@ -184,6 +213,9 @@ void ResultTab::refreshSurfaces() {
     } else if (removedMode == 2
                && result_->removedLocalPeriodic.size() == result_->removed.size()) {
         removed = &result_->removedLocalPeriodic;
+    } else if (removedMode == 3
+               && result_->removedLocalSpots.size() == result_->removed.size()) {
+        removed = &result_->removedLocalSpots;
     }
     removedView_->setSurface(&result_->grid, removed, true);
 }
@@ -197,13 +229,17 @@ void ResultTab::resetViews() {
 void ResultTab::updateMetrics() {
     if (!result_) return;
     if (previewMode_) {
+        const QString samplingText = result_->centerProfileInMillimetres
+            ? tr("%1 mm/pixel").arg(QString::number(result_->lateralSampleMillimetres, 'g', 8))
+            : tr("未知（横轴使用 pixel）");
         metricsLabel_->setText(
-            tr("已导入预览  |  网格 %1×%2  |  有效点 %3  |  残差 RMS %4  |  PV %5")
+            tr("已导入预览  |  网格 %1×%2  |  有效点 %3  |  残差 RMS %4  |  PV %5  |  横向采样 %6")
                 .arg(result_->grid.width)
                 .arg(result_->grid.height)
                 .arg(static_cast<qulonglong>(result_->before.validPoints))
                 .arg(formatMetric(result_->before.rms))
-                .arg(formatMetric(result_->before.pv)));
+                .arg(formatMetric(result_->before.pv))
+                .arg(samplingText));
         return;
     }
     const double reduction = result_->before.rms > 0.0
@@ -224,11 +260,14 @@ void ResultTab::updateMetrics() {
 void ResultTab::updatePlots() {
     if (!result_) return;
     const QColor beforeColor(52, 91, 164);
+    const QString profileXLabel = result_->centerProfileInMillimetres
+        ? tr("口径中心横向位置 (mm)")
+        : tr("口径中心横向位置 (pixel，XYZ 未提供有效采样间隔)");
     const QColor afterColor(202, 75, 61);
     if (previewMode_) {
         profilePlot_->setPlot(
             QVector<PlotSeries>{{tr("导入数据"), toPoints(result_->centerProfileBefore), beforeColor}},
-            tr("口径中心横向位置 (mm)"),
+            profileXLabel,
             tr("残差高度"),
             tr("导入数据中心残差剖面"));
         psdPlot_->setPlot(
@@ -243,7 +282,7 @@ void ResultTab::updatePlots() {
             {tr("处理前"), toPoints(result_->centerProfileBefore), beforeColor},
             {tr("处理后"), toPoints(result_->centerProfileAfter), afterColor}
         },
-        tr("口径中心横向位置 (mm)"),
+        profileXLabel,
         tr("残差高度"),
         tr("中心残差剖面对比"));
     psdPlot_->setPlot(

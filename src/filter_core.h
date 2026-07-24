@@ -15,9 +15,30 @@ struct ZygoGrid {
     int y0 = 0;
     int width = 0;
     int height = 0;
-    double pixelPitch = 1.0;
+    // Raw lateral sample spacing from the XYZ header. Some exporter variants
+    // omit this field or place a timestamp/serial number at the same position.
+    double pixelPitch = 0.0;
+    bool pixelPitchValid = false;
     std::vector<double> z;
     std::vector<std::uint8_t> valid;
+};
+
+struct SpotRegion {
+    // XYZ grid coordinates (not local array indices).
+    double x = 0.0;
+    double y = 0.0;
+    double radius = 12.0;
+};
+
+struct SpotDetectionParameters {
+    // Robust multi-scale spot-detection settings. Detection only generates
+    // editable candidate circles; it does not alter the surface data.
+    double thresholdSigma = 4.5;
+    int minimumRadiusPixels = 3;
+    int maximumRadiusPixels = 36;
+    double minimumRadialSymmetry = 0.18;
+    int maximumCount = 256;
+    double radiusPaddingPixels = 2.0;
 };
 
 struct Metrics {
@@ -36,10 +57,13 @@ struct DataSetResult {
     std::vector<double> removed;
     std::vector<double> removedGlobalRing;
     std::vector<double> removedLocalPeriodic;
+    std::vector<double> removedLocalSpots;
     Metrics before;
     Metrics after;
     std::vector<std::pair<double, double>> centerProfileBefore;
     std::vector<std::pair<double, double>> centerProfileAfter;
+    bool centerProfileInMillimetres = false;
+    double lateralSampleMillimetres = 0.0;
     std::vector<std::pair<double, double>> radialPsdBefore;
     std::vector<std::pair<double, double>> radialPsdAfter;
 };
@@ -78,6 +102,39 @@ struct ProcessingParameters {
     double coherentFloorMaxDb = 18.0;
     double coherentFloorScale = 3.0;
     double coherentAngularThresholdDb = 2.0;
+
+    // Optional local fractional Fourier transform (FrFT) assistance.  FrFT is
+    // used only as a chirp detector.  It estimates whether a directional local
+    // profile has linearly changing spatial frequency, then expands the local
+    // FFT soft mask around that direction.  Data is never deleted directly in
+    // multiple fractional domains.
+    bool enableLocalFrftAssist = true;
+    int frftProfileSamples = 64;
+    double frftAlphaMin = 0.70;
+    double frftAlphaMax = 1.30;
+    double frftAlphaStep = 0.05;
+    double frftMinimumConcentrationGainDb = 1.00;
+    double frftMaximumBandExpansion = 16.0;
+    double frftDirectionHalfWidthDegrees = 12.0;
+    double frftFloorMaxDb = 14.0;
+    double frftFloorScale = 3.0;
+
+    // Optional local circular-spot / contamination repair. This stage is
+    // intentionally spatial rather than spectral: each user-marked circular
+    // region is reconstructed from a robust annular quadratic background plus
+    // a harmonic residual interpolation. It is suited to isolated bullseye
+    // spots, dust marks and local phase-dropouts that should not be removed by
+    // global FFT/FrFT attenuation.
+    bool enableLocalSpotRepair = false;
+    // true: temporarily exclude selected circles from detrending/frequency analysis,
+    // then restore them by interpolation before output; false: keep them in the
+    // analysis and still interpolate them before output. The final XYZ and result
+    // views never expose these user-marked circles as No Data.
+    bool spotMaskAsNoData = true;
+    std::vector<SpotRegion> localSpotRegions;
+    double spotBlendWidthPixels = 4.0;
+    double spotRepairStrength = 1.0;
+    int spotHarmonicIterations = 250;
 
     std::vector<std::pair<double, double>> globalRingBands;
     // Legacy MyData range used by the v1 batch API.
@@ -164,6 +221,14 @@ ZygoGrid readZygoXYZ(const std::string& fileName);
 DataSetResult buildPreviewDataSet(
     const std::string& targetPath,
     int radialPsdSize = 512,
+    ProgressCallback progress = {},
+    LogCallback log = {},
+    CancelCallback cancelled = {});
+
+std::vector<SpotRegion> detectCircularSpots(
+    const ZygoGrid& grid,
+    const std::vector<double>& residual,
+    const SpotDetectionParameters& parameters = {},
     ProgressCallback progress = {},
     LogCallback log = {},
     CancelCallback cancelled = {});

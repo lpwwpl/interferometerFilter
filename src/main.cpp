@@ -11,7 +11,7 @@ int main(int argc, char* argv[]) {
     QApplication application(argc, argv);
     QCoreApplication::setOrganizationName(QStringLiteral("OpticalMetrology"));
     QCoreApplication::setApplicationName(QStringLiteral("InterferometerFilterQt"));
-    QCoreApplication::setApplicationVersion(QStringLiteral("2.2.0"));
+    QCoreApplication::setApplicationVersion(QStringLiteral("2.5.4.1"));
 
     if (QStyleFactory::keys().contains(QStringLiteral("Fusion"))) {
         application.setStyle(QStyleFactory::create(QStringLiteral("Fusion")));

@@ -45,6 +45,29 @@ std::vector<std::string> split(const std::string& text) {
     return values;
 }
 
+
+// Convert a plausible Zygo lateral sample spacing to millimetres/pixel.
+// Common Format-1 exports store this value in metres (for example 0.000151916),
+// while some third-party exporters store millimetres directly. Large integer-like
+// values are usually timestamps or serial numbers and must never be used as pitch.
+bool pitchToMillimetres(double rawPitch, double& millimetres) {
+    if (!std::isfinite(rawPitch) || rawPitch <= 0.0) return false;
+
+    // Metres/pixel: 0.1 micrometre through 10 millimetres.
+    if (rawPitch >= 1e-7 && rawPitch < 1e-2) {
+        millimetres = rawPitch * 1000.0;
+        return std::isfinite(millimetres) && millimetres > 0.0;
+    }
+
+    // Millimetres/pixel: accept a deliberately broad but physically plausible range.
+    if (rawPitch >= 1e-2 && rawPitch <= 100.0) {
+        millimetres = rawPitch;
+        return true;
+    }
+
+    return false;
+}
+
 double median(std::vector<double> values) {
     if (values.empty()) return 0.0;
     const std::size_t mid = values.size() / 2;
@@ -591,6 +614,219 @@ int reflectIndex(int value, int size) {
     return value;
 }
 
+struct FrftAssistResult {
+    bool detected = false;
+    double bestAlpha = 1.0;
+    double concentrationGainDb = 0.0;
+    double frequencyLow = 0.0;
+    double frequencyHigh = 0.0;
+};
+
+double bilinearPatchSample(const std::vector<double>& values,
+                           int size,
+                           double x,
+                           double y) {
+    x = std::clamp(x, 0.0, static_cast<double>(size - 1));
+    y = std::clamp(y, 0.0, static_cast<double>(size - 1));
+    const int x0 = static_cast<int>(std::floor(x));
+    const int y0 = static_cast<int>(std::floor(y));
+    const int x1 = std::min(x0 + 1, size - 1);
+    const int y1 = std::min(y0 + 1, size - 1);
+    const double tx = x - x0;
+    const double ty = y - y0;
+    const double a = values[indexOf(x0, y0, size)] * (1.0 - tx)
+        + values[indexOf(x1, y0, size)] * tx;
+    const double b = values[indexOf(x0, y1, size)] * (1.0 - tx)
+        + values[indexOf(x1, y1, size)] * tx;
+    return a * (1.0 - ty) + b * ty;
+}
+
+std::vector<double> directionalProfile(const std::vector<double>& detrendedPatch,
+                                       int patchSize,
+                                       double phaseDirection,
+                                       int sampleCount,
+                                       double& spanPixels) {
+    sampleCount = std::clamp(sampleCount, 32, 128);
+    // FrFT detection is intentionally inexpensive.  The profile covers most of
+    // the patch while averaging several parallel lines along the fringe tangent.
+    const double center = 0.5 * (patchSize - 1);
+    const double halfSpan = 0.43 * (patchSize - 1);
+    const double crossHalfSpan = 0.14 * patchSize;
+    constexpr int crossSamples = 7;
+    spanPixels = 2.0 * halfSpan;
+    const double dx = std::cos(phaseDirection);
+    const double dy = std::sin(phaseDirection);
+    const double tx = -dy;
+    const double ty = dx;
+
+    std::vector<double> profile(static_cast<std::size_t>(sampleCount), 0.0);
+    for (int i = 0; i < sampleCount; ++i) {
+        const double unit = sampleCount > 1
+            ? -1.0 + 2.0 * i / static_cast<double>(sampleCount - 1)
+            : 0.0;
+        const double along = unit * halfSpan;
+        double sum = 0.0;
+        for (int j = 0; j < crossSamples; ++j) {
+            const double crossUnit = crossSamples > 1
+                ? -1.0 + 2.0 * j / static_cast<double>(crossSamples - 1)
+                : 0.0;
+            const double across = crossUnit * crossHalfSpan;
+            const double x = center + along * dx + across * tx;
+            const double y = center + along * dy + across * ty;
+            sum += bilinearPatchSample(detrendedPatch, patchSize, x, y);
+        }
+        profile[static_cast<std::size_t>(i)] = sum / crossSamples;
+    }
+
+    // Remove a residual line and apply a Hann window.  Unit RMS normalization
+    // makes concentration values comparable between windows and FrFT orders.
+    double sumX = 0.0;
+    double sumY = 0.0;
+    double sumXX = 0.0;
+    double sumXY = 0.0;
+    for (int i = 0; i < sampleCount; ++i) {
+        const double x = i - 0.5 * (sampleCount - 1);
+        sumX += x;
+        sumY += profile[static_cast<std::size_t>(i)];
+        sumXX += x * x;
+        sumXY += x * profile[static_cast<std::size_t>(i)];
+    }
+    const double denominator = sampleCount * sumXX - sumX * sumX;
+    const double slope = std::abs(denominator) > 1e-30
+        ? (sampleCount * sumXY - sumX * sumY) / denominator
+        : 0.0;
+    const double intercept = (sumY - slope * sumX) / sampleCount;
+    double energy = 0.0;
+    for (int i = 0; i < sampleCount; ++i) {
+        const double x = i - 0.5 * (sampleCount - 1);
+        const double w = 0.5 - 0.5 * std::cos(2.0 * PI * i / (sampleCount - 1));
+        double value = (profile[static_cast<std::size_t>(i)] - (intercept + slope * x)) * w;
+        profile[static_cast<std::size_t>(i)] = value;
+        energy += value * value;
+    }
+    const double scale = energy > 1e-30 ? std::sqrt(sampleCount / energy) : 0.0;
+    for (double& value : profile) value *= scale;
+    return profile;
+}
+
+std::vector<double> fractionalFourierPower(const std::vector<double>& profile,
+                                           double alpha) {
+    const int size = static_cast<int>(profile.size());
+    std::vector<double> power(static_cast<std::size_t>(size), 0.0);
+    const double phi = alpha * PI / 2.0;
+    const double sine = std::sin(phi);
+    if (std::abs(sine) < 1e-6) return power;
+    const double cotangent = std::cos(phi) / sine;
+    const double cosecant = 1.0 / sine;
+    const double center = 0.5 * (size - 1);
+    const double coordinateScale = std::sqrt(static_cast<double>(size));
+
+    for (int k = 0; k < size; ++k) {
+        const double u = (k - center) / coordinateScale;
+        Complex sum(0.0, 0.0);
+        for (int j = 0; j < size; ++j) {
+            const double t = (j - center) / coordinateScale;
+            const double phase = PI * ((t * t + u * u) * cotangent
+                                        - 2.0 * t * u * cosecant);
+            sum += profile[static_cast<std::size_t>(j)]
+                * Complex(std::cos(phase), std::sin(phase));
+        }
+        power[static_cast<std::size_t>(k)] = std::norm(sum);
+    }
+    return power;
+}
+
+double fractionalConcentration(const std::vector<double>& power) {
+    if (power.empty()) return 0.0;
+    double total = std::accumulate(power.begin(), power.end(), 0.0) + 1e-300;
+    std::array<double, 4> largest{};
+    for (double value : power) {
+        if (value <= largest[3]) continue;
+        largest[3] = value;
+        for (int i = 3; i > 0 && largest[i] > largest[i - 1]; --i) {
+            std::swap(largest[i], largest[i - 1]);
+        }
+    }
+    return std::accumulate(largest.begin(), largest.end(), 0.0) / total;
+}
+
+FrftAssistResult analyzeDirectionalChirp(
+    const std::vector<double>& detrendedPatch,
+    int patchSize,
+    double phaseDirection,
+    double apertureSamples,
+    const std::pair<double, double>& band,
+    int profileSamples,
+    double alphaMin,
+    double alphaMax,
+    double alphaStep,
+    double minimumGainDb,
+    double maximumBandExpansion) {
+    FrftAssistResult result;
+    if (alphaStep <= 0.0 || alphaMax < alphaMin || maximumBandExpansion <= 0.0) {
+        return result;
+    }
+    double spanPixels = 0.0;
+    const std::vector<double> profile = directionalProfile(
+        detrendedPatch, patchSize, phaseDirection, profileSamples, spanPixels);
+    double profileEnergy = 0.0;
+    for (double value : profile) profileEnergy += value * value;
+    if (profileEnergy < 1e-8 || spanPixels <= 1.0) return result;
+
+    const double fftConcentration = fractionalConcentration(
+        fractionalFourierPower(profile, 1.0));
+    double bestConcentration = fftConcentration;
+    double bestAlpha = 1.0;
+    for (double alpha = alphaMin; alpha <= alphaMax + 0.5 * alphaStep; alpha += alphaStep) {
+        if (std::abs(alpha - 1.0) < 0.5 * alphaStep) continue;
+        const double concentration = fractionalConcentration(
+            fractionalFourierPower(profile, alpha));
+        if (concentration > bestConcentration) {
+            bestConcentration = concentration;
+            bestAlpha = alpha;
+        }
+    }
+    result.bestAlpha = bestAlpha;
+    result.concentrationGainDb = 10.0 * std::log10(
+        (bestConcentration + 1e-30) / (fftConcentration + 1e-30));
+    if (std::abs(bestAlpha - 1.0) < std::max(0.03, 0.5 * alphaStep)
+        || result.concentrationGainDb < minimumGainDb) {
+        return result;
+    }
+
+    // FrFT decides whether this is a chirp.  The ordinary directional FFT then
+    // provides a physically interpretable local support in cycles/aperture.
+    std::vector<Complex> spectrum(profile.size());
+    for (std::size_t i = 0; i < profile.size(); ++i) spectrum[i] = profile[i];
+    fft1(spectrum, false);
+    std::vector<double> inRangePower;
+    double maximumPower = 0.0;
+    const double allowedLow = std::max(0.0, band.first - maximumBandExpansion);
+    const double allowedHigh = band.second + maximumBandExpansion;
+    for (int k = 1; k <= static_cast<int>(profile.size()) / 2; ++k) {
+        const double frequency = k * apertureSamples / spanPixels;
+        if (frequency < allowedLow || frequency > allowedHigh) continue;
+        const double value = std::norm(spectrum[static_cast<std::size_t>(k)]);
+        inRangePower.push_back(value);
+        maximumPower = std::max(maximumPower, value);
+    }
+    const double noiseFloor = median(inRangePower) + 1e-30;
+    const double supportThreshold = std::max(4.0 * noiseFloor, 0.035 * maximumPower);
+    double low = band.first;
+    double high = band.second;
+    for (int k = 1; k <= static_cast<int>(profile.size()) / 2; ++k) {
+        const double frequency = k * apertureSamples / spanPixels;
+        if (frequency < allowedLow || frequency > allowedHigh) continue;
+        if (std::norm(spectrum[static_cast<std::size_t>(k)]) < supportThreshold) continue;
+        low = std::min(low, frequency);
+        high = std::max(high, frequency);
+    }
+    result.frequencyLow = std::max(allowedLow, low);
+    result.frequencyHigh = std::min(allowedHigh, high);
+    result.detected = result.frequencyHigh > result.frequencyLow;
+    return result;
+}
+
 std::vector<double> stftAdaptiveNotch(const ZygoGrid& grid,
                                       const std::vector<double>& residual,
                                       int patchSize,
@@ -604,10 +840,21 @@ std::vector<double> stftAdaptiveNotch(const ZygoGrid& grid,
                                       double coherentFloorMaxDb,
                                       double coherentFloorScale,
                                       double coherentAngularThresholdDb,
+                                      bool enableLocalFrftAssist,
+                                      int frftProfileSamples,
+                                      double frftAlphaMin,
+                                      double frftAlphaMax,
+                                      double frftAlphaStep,
+                                      double frftMinimumConcentrationGainDb,
+                                      double frftMaximumBandExpansion,
+                                      double frftDirectionHalfWidthDegrees,
+                                      double frftFloorMaxDb,
+                                      double frftFloorScale,
                                       int progressBegin,
                                       int progressEnd,
                                       const std::string& progressText,
                                       const ProgressCallback& progress,
+                                      const LogCallback& log,
                                       const CancelCallback& cancelled) {
     if (patchSize <= 0 || (patchSize & (patchSize - 1)) != 0) {
         throw std::runtime_error("STFT patch size must be a positive power of two");
@@ -662,6 +909,8 @@ std::vector<double> stftAdaptiveNotch(const ZygoGrid& grid,
     const int countY = 1 + (paddedHeight - patchSize) / stride;
     const int totalPatches = std::max(1, countX * countY);
     int completedPatches = 0;
+    int frftEvaluatedBands = 0;
+    int frftDetectedBands = 0;
 
     for (int y0 = 0; y0 + patchSize <= paddedHeight; y0 += stride) {
         for (int x0 = 0; x0 + patchSize <= paddedWidth; x0 += stride) {
@@ -680,12 +929,15 @@ std::vector<double> stftAdaptiveNotch(const ZygoGrid& grid,
             double slopeY = 0.0;
             localPlane(local, mask, patchSize, offset, slopeX, slopeY);
             std::vector<Complex> spectrum(local.size());
+            std::vector<double> detrendedPatch(local.size(), 0.0);
             for (int y = 0; y < patchSize; ++y) {
                 for (int x = 0; x < patchSize; ++x) {
+                    const int k = indexOf(x, y, patchSize);
                     const double analysisWindow = window[x] * window[y];
-                    spectrum[indexOf(x, y, patchSize)] =
-                        (local[indexOf(x, y, patchSize)] - (offset + slopeX * x + slopeY * y))
-                        * analysisWindow;
+                    detrendedPatch[static_cast<std::size_t>(k)] =
+                        local[static_cast<std::size_t>(k)] - (offset + slopeX * x + slopeY * y);
+                    spectrum[static_cast<std::size_t>(k)] =
+                        detrendedPatch[static_cast<std::size_t>(k)] * analysisWindow;
                 }
             }
             fft2(spectrum, patchSize, false);
@@ -710,13 +962,16 @@ std::vector<double> stftAdaptiveNotch(const ZygoGrid& grid,
                 : positiveExcess;
 
             // A curved or locally chirped fringe does not form one isolated FFT
-            // pixel.  Its energy spreads along a radial interval, so a pure
-            // peak/background notch leaves visible shoulders.  In deep mode we
-            // measure angular concentration for each requested band.  A coherent
-            // direction raises a soft attenuation floor across that band within
-            // the current patch; isotropic roughness keeps the floor near zero.
+            // pixel.  Deep coherent suppression handles broad directional
+            // energy inside the requested bands.  Optional local FrFT analysis
+            // goes one step further: it extracts a profile in the phase-gradient
+            // direction, searches a small set of fractional orders, and—only
+            // when chirp concentration improves—extends a directional FFT mask.
+            // No sample is deleted directly in a fractional domain.
             std::vector<double> coherentFloorDb(spectrum.size(), 0.0);
-            if (deepCoherentSuppression && coherentFloorMaxDb > 0.0) {
+            std::vector<double> frftFloorDb(spectrum.size(), 0.0);
+            if ((deepCoherentSuppression && coherentFloorMaxDb > 0.0)
+                || (enableLocalFrftAssist && frftFloorMaxDb > 0.0)) {
                 for (const auto& band : bands) {
                     std::vector<double> histogram(angularBinCount, 0.0);
                     double maximumScoreDb = -std::numeric_limits<double>::infinity();
@@ -731,8 +986,7 @@ std::vector<double> stftAdaptiveNotch(const ZygoGrid& grid,
                         histogram[static_cast<std::size_t>(angularBinMap[k])] +=
                             whitenedDb * whitenedDb;
                     }
-                    // Circular smoothing approximates a one-bin Gaussian while
-                    // keeping 0 and pi as the same fringe orientation.
+                    // Circular smoothing keeps 0 and pi as the same orientation.
                     for (int smoothingPass = 0; smoothingPass < 2; ++smoothingPass) {
                         std::vector<double> smoothed(histogram.size(), 0.0);
                         for (int i = 0; i < angularBinCount; ++i) {
@@ -744,20 +998,96 @@ std::vector<double> stftAdaptiveNotch(const ZygoGrid& grid,
                         histogram.swap(smoothed);
                     }
                     const double histogramMedian = median(histogram) + 1e-30;
-                    const double histogramMaximum = *std::max_element(
-                        histogram.begin(), histogram.end());
+                    const auto maximumIt = std::max_element(histogram.begin(), histogram.end());
+                    const double histogramMaximum = maximumIt != histogram.end() ? *maximumIt : 0.0;
+                    const int maximumAngleBin = maximumIt != histogram.end()
+                        ? static_cast<int>(std::distance(histogram.begin(), maximumIt))
+                        : 0;
                     const double angularExcessDb = 10.0 * std::log10(
                         (histogramMaximum + 1e-30) / histogramMedian);
                     const double peakConfidence = smoothstep(
                         (maximumScoreDb - (thresholdDb + 0.5)) / 2.0);
-                    const double floorDb = peakConfidence * std::clamp(
-                        coherentFloorScale * (angularExcessDb - coherentAngularThresholdDb),
-                        0.0,
-                        coherentFloorMaxDb);
-                    if (floorDb <= 0.0) continue;
-                    for (std::size_t k = 0; k < spectrum.size(); ++k) {
-                        const double weight = bandWeight(frequencyMap[k], {band}, 4.0);
-                        coherentFloorDb[k] = std::max(coherentFloorDb[k], floorDb * weight);
+
+                    if (deepCoherentSuppression && coherentFloorMaxDb > 0.0) {
+                        const double floorDb = peakConfidence * std::clamp(
+                            coherentFloorScale * (angularExcessDb - coherentAngularThresholdDb),
+                            0.0,
+                            coherentFloorMaxDb);
+                        if (floorDb > 0.0) {
+                            for (std::size_t k = 0; k < spectrum.size(); ++k) {
+                                const double weight = bandWeight(frequencyMap[k], {band}, 4.0);
+                                coherentFloorDb[k] = std::max(coherentFloorDb[k], floorDb * weight);
+                            }
+                        }
+                    }
+
+                    // Only scan FrFT orders for patches that already show a
+                    // reliable directional spectrum.  This avoids fitting chirps
+                    // to isotropic roughness or weak/noisy windows.
+                    if (enableLocalFrftAssist
+                        && peakConfidence > 0.20
+                        && angularExcessDb > coherentAngularThresholdDb + 0.5) {
+                        ++frftEvaluatedBands;
+                        const double centralDirection =
+                            (maximumAngleBin + 0.5) * PI / angularBinCount;
+                        FrftAssistResult frft;
+                        double phaseDirection = centralDirection;
+                        // The angular histogram is deliberately coarse.  Test
+                        // the central direction and its two neighbouring bins
+                        // so slightly curved fringes are not missed because of
+                        // a five-degree quantization error.
+                        for (int directionOffset = -1; directionOffset <= 1; ++directionOffset) {
+                            double candidateDirection = centralDirection
+                                + directionOffset * PI / angularBinCount;
+                            while (candidateDirection < 0.0) candidateDirection += PI;
+                            while (candidateDirection >= PI) candidateDirection -= PI;
+                            const FrftAssistResult candidate = analyzeDirectionalChirp(
+                                detrendedPatch,
+                                patchSize,
+                                candidateDirection,
+                                apertureSamples,
+                                band,
+                                frftProfileSamples,
+                                frftAlphaMin,
+                                frftAlphaMax,
+                                frftAlphaStep,
+                                frftMinimumConcentrationGainDb,
+                                frftMaximumBandExpansion);
+                            if (candidate.concentrationGainDb > frft.concentrationGainDb) {
+                                frft = candidate;
+                                phaseDirection = candidateDirection;
+                            }
+                        }
+                        if (frft.detected) {
+                            ++frftDetectedBands;
+                            const double floorDb = peakConfidence * std::clamp(
+                                2.5 + frftFloorScale *
+                                    (frft.concentrationGainDb - frftMinimumConcentrationGainDb),
+                                0.0,
+                                frftFloorMaxDb);
+                            const double halfWidth = std::max(
+                                1.0, frftDirectionHalfWidthDegrees) * PI / 180.0;
+                            const std::pair<double, double> localSupport{
+                                frft.frequencyLow, frft.frequencyHigh};
+                            for (std::size_t k = 0; k < spectrum.size(); ++k) {
+                                const double radialWeight = bandWeight(
+                                    frequencyMap[k], {localSupport}, 3.0);
+                                if (radialWeight <= 0.0) continue;
+                                const double binAngle =
+                                    (angularBinMap[k] + 0.5) * PI / angularBinCount;
+                                double distance = std::abs(binAngle - phaseDirection);
+                                distance = std::min(distance, PI - distance);
+                                double directionWeight = 0.0;
+                                if (distance <= halfWidth) {
+                                    directionWeight = 1.0;
+                                } else if (distance < 2.0 * halfWidth) {
+                                    directionWeight = smoothstep(
+                                        (2.0 * halfWidth - distance) / halfWidth);
+                                }
+                                frftFloorDb[k] = std::max(
+                                    frftFloorDb[k], floorDb * radialWeight * directionWeight);
+                            }
+                        }
                     }
                 }
             }
@@ -767,15 +1097,22 @@ std::vector<double> stftAdaptiveNotch(const ZygoGrid& grid,
                     const int k = indexOf(x, y, patchSize);
                     const double frequency = frequencyMap[static_cast<std::size_t>(k)];
                     const double weight = bandWeight(frequency, bands, 4.0);
-                    if (weight <= 0.0) continue;
-                    const double effectiveExcess = std::max(
-                        positiveExcess[k], broadenedExcess[k]);
-                    const double peakAttenuation = std::clamp(
-                        attenuationScale * effectiveExcess, 0.0, maximumAttenuationDb);
-                    const double attenuation = std::max(
-                        peakAttenuation, coherentFloorDb[static_cast<std::size_t>(k)]);
-                    const double attenuatedGain = std::pow(10.0, -attenuation / 20.0);
-                    gain[k] = 1.0 - weight * (1.0 - attenuatedGain);
+                    double combinedGain = 1.0;
+                    if (weight > 0.0) {
+                        const double effectiveExcess = std::max(
+                            positiveExcess[k], broadenedExcess[k]);
+                        const double peakAttenuation = std::clamp(
+                            attenuationScale * effectiveExcess, 0.0, maximumAttenuationDb);
+                        const double attenuation = std::max(
+                            peakAttenuation, coherentFloorDb[static_cast<std::size_t>(k)]);
+                        const double attenuatedGain = std::pow(10.0, -attenuation / 20.0);
+                        combinedGain = 1.0 - weight * (1.0 - attenuatedGain);
+                    }
+                    if (frftFloorDb[static_cast<std::size_t>(k)] > 0.0) {
+                        combinedGain = std::min(combinedGain, std::pow(
+                            10.0, -frftFloorDb[static_cast<std::size_t>(k)] / 20.0));
+                    }
+                    gain[k] = combinedGain;
                 }
             }
 
@@ -810,6 +1147,12 @@ std::vector<double> stftAdaptiveNotch(const ZygoGrid& grid,
                 emitProgress(progress, value, progressText);
             }
         }
+    }
+
+    if (enableLocalFrftAssist) {
+        emitLog(log, progressText + ": local FrFT evaluated "
+                     + std::to_string(frftEvaluatedBands) + " directional band-windows; "
+                     + std::to_string(frftDetectedBands) + " passed chirp confidence.");
     }
 
     std::vector<double> result(static_cast<std::size_t>(grid.width) * grid.height, 0.0);
@@ -1005,16 +1348,20 @@ std::vector<std::pair<double, double>> centerProfile(const ZygoGrid& grid,
                                                      const std::vector<double>& values) {
     const auto [centerX, centerY] = validCentroid(grid);
     const int y = std::clamp(static_cast<int>(std::lround(centerY)), 0, grid.height - 1);
-    double pitchMillimetres = grid.pixelPitch;
-    if (std::abs(pitchMillimetres) < 0.01) pitchMillimetres *= 1000.0;
-    if (!std::isfinite(pitchMillimetres) || pitchMillimetres <= 0.0) pitchMillimetres = 1.0;
+
+    double pitchMillimetres = 0.0;
+    const bool useMillimetres = grid.pixelPitchValid
+        && pitchToMillimetres(grid.pixelPitch, pitchMillimetres);
 
     std::vector<std::pair<double, double>> profile;
     profile.reserve(grid.width);
     for (int x = 0; x < grid.width; ++x) {
         const int k = indexOf(x, y, grid.width);
         if (!grid.valid[k] || !std::isfinite(values[k])) continue;
-        profile.emplace_back((x - centerX) * pitchMillimetres, values[k]);
+        const double horizontal = useMillimetres
+            ? (x - centerX) * pitchMillimetres
+            : (x - centerX);
+        profile.emplace_back(horizontal, values[k]);
     }
     return profile;
 }
@@ -1125,6 +1472,12 @@ DataSetResult makeResult(std::string name,
     }
     result.before = calculateMetrics(result.residualBefore, grid.valid);
     result.after = calculateMetrics(result.residualAfter, grid.valid);
+    double pitchMillimetres = 0.0;
+    result.centerProfileInMillimetres = grid.pixelPitchValid
+        && pitchToMillimetres(grid.pixelPitch, pitchMillimetres);
+    result.lateralSampleMillimetres = result.centerProfileInMillimetres
+        ? pitchMillimetres
+        : 0.0;
     result.centerProfileBefore = centerProfile(grid, result.residualBefore);
     result.centerProfileAfter = centerProfile(grid, result.residualAfter);
     result.radialPsdBefore = radialPsd(grid, result.residualBefore, radialPsdSize, cancelled);
@@ -1199,7 +1552,25 @@ ZygoGrid readZygoXYZ(const std::string& fileName) {
     }
     {
         const std::vector<std::string> tokens = split(grid.header.at(7));
-        if (tokens.size() > 7) grid.pixelPitch = std::stod(tokens[7]);
+        // In the Zygo Format-1 files used by this project, lateral resolution is
+        // normally field 7 in one-based notation (tokens[6]); tokens[7] is often
+        // a timestamp/serial number such as 1779779726. Some third-party exports
+        // shift the field by one, so accept tokens[7] only as a validated fallback.
+        const int candidateIndices[] = {6, 7};
+        for (int candidateIndex : candidateIndices) {
+            if (candidateIndex >= static_cast<int>(tokens.size())) continue;
+            try {
+                const double candidate = std::stod(tokens[static_cast<std::size_t>(candidateIndex)]);
+                double pitchMillimetres = 0.0;
+                if (pitchToMillimetres(candidate, pitchMillimetres)) {
+                    grid.pixelPitch = candidate;
+                    grid.pixelPitchValid = true;
+                    break;
+                }
+            } catch (const std::exception&) {
+                // Try the next known field position.
+            }
+        }
     }
     if (grid.width <= 0 || grid.height <= 0) {
         throw std::runtime_error("invalid grid dimensions in: " + fileName);
@@ -2075,6 +2446,272 @@ std::vector<double> polarRingFilterMulti(const ZygoGrid& grid,
     return output;
 }
 
+
+
+int applyCircularSpotMask(ZygoGrid& grid,
+                          const std::vector<SpotRegion>& regions,
+                          const CancelCallback& cancelled) {
+    int maskedPoints = 0;
+    for (const SpotRegion& region : regions) {
+        checkCancelled(cancelled);
+        const double centerX = region.x - grid.x0;
+        const double centerY = region.y - grid.y0;
+        const double radius = std::clamp(region.radius, 2.0, 120.0);
+        const int x0 = std::max(0, static_cast<int>(std::floor(centerX - radius)));
+        const int x1 = std::min(grid.width - 1, static_cast<int>(std::ceil(centerX + radius)));
+        const int y0 = std::max(0, static_cast<int>(std::floor(centerY - radius)));
+        const int y1 = std::min(grid.height - 1, static_cast<int>(std::ceil(centerY + radius)));
+        for (int y = y0; y <= y1; ++y) {
+            for (int x = x0; x <= x1; ++x) {
+                if (std::hypot(x - centerX, y - centerY) > radius) continue;
+                const int k = indexOf(x, y, grid.width);
+                if (grid.valid[k]) {
+                    grid.valid[k] = 0;
+                    grid.z[k] = std::numeric_limits<double>::quiet_NaN();
+                    ++maskedPoints;
+                }
+            }
+        }
+    }
+    return maskedPoints;
+}
+
+struct SpotRepairOutput {
+    std::vector<double> values;
+    int repaired = 0;
+    int skipped = 0;
+};
+
+bool fitSpotAnnularBackground(const ZygoGrid& grid,
+                              const std::vector<double>& input,
+                              double centerX,
+                              double centerY,
+                              double radius,
+                              double blendWidth,
+                              std::array<double, 6>& coefficients,
+                              const CancelCallback& cancelled) {
+    const double annulusInner = radius + std::max(2.0, 0.5 * blendWidth);
+    const double annulusOuter = radius + std::max(8.0, 0.85 * radius);
+    const int x0 = std::max(0, static_cast<int>(std::floor(centerX - annulusOuter)));
+    const int x1 = std::min(grid.width - 1, static_cast<int>(std::ceil(centerX + annulusOuter)));
+    const int y0 = std::max(0, static_cast<int>(std::floor(centerY - annulusOuter)));
+    const int y1 = std::min(grid.height - 1, static_cast<int>(std::ceil(centerY + annulusOuter)));
+
+    struct Sample {
+        std::array<double, 6> basis{};
+        double value = 0.0;
+        double weight = 1.0;
+    };
+    std::vector<Sample> samples;
+    samples.reserve(static_cast<std::size_t>((x1 - x0 + 1) * (y1 - y0 + 1)));
+    const double coordinateScale = std::max(1.0, annulusOuter);
+    for (int y = y0; y <= y1; ++y) {
+        for (int x = x0; x <= x1; ++x) {
+            const int k = indexOf(x, y, grid.width);
+            if (!grid.valid[k] || !std::isfinite(input[static_cast<std::size_t>(k)])) continue;
+            const double dx = x - centerX;
+            const double dy = y - centerY;
+            const double distance = std::hypot(dx, dy);
+            if (distance < annulusInner || distance > annulusOuter) continue;
+            const double xn = dx / coordinateScale;
+            const double yn = dy / coordinateScale;
+            Sample sample;
+            sample.basis = {1.0, xn, yn, xn * xn, xn * yn, yn * yn};
+            sample.value = input[static_cast<std::size_t>(k)];
+            samples.push_back(sample);
+        }
+    }
+    if (samples.size() < 48U) return false;
+
+    for (int iteration = 0; iteration < 3; ++iteration) {
+        checkCancelled(cancelled);
+        double matrix[6][6]{};
+        double rhs[6]{};
+        for (const Sample& sample : samples) {
+            for (int i = 0; i < 6; ++i) {
+                rhs[i] += sample.weight * sample.basis[i] * sample.value;
+                for (int j = 0; j < 6; ++j) {
+                    matrix[i][j] += sample.weight * sample.basis[i] * sample.basis[j];
+                }
+            }
+        }
+        try {
+            coefficients = solve6(matrix, rhs);
+        } catch (const std::exception&) {
+            return false;
+        }
+
+        std::vector<double> absoluteResidual;
+        absoluteResidual.reserve(samples.size());
+        for (const Sample& sample : samples) {
+            double fitted = 0.0;
+            for (int i = 0; i < 6; ++i) fitted += coefficients[i] * sample.basis[i];
+            absoluteResidual.push_back(std::abs(sample.value - fitted));
+        }
+        const double robustSigma = 1.4826 * median(std::move(absoluteResidual)) + 1e-30;
+        const double huberLimit = 2.8 * robustSigma;
+        for (Sample& sample : samples) {
+            double fitted = 0.0;
+            for (int i = 0; i < 6; ++i) fitted += coefficients[i] * sample.basis[i];
+            const double residual = std::abs(sample.value - fitted);
+            sample.weight = residual <= huberLimit ? 1.0 : huberLimit / residual;
+        }
+    }
+    return true;
+}
+
+double evaluateSpotBackground(const std::array<double, 6>& coefficients,
+                              double dx,
+                              double dy,
+                              double scale) {
+    const double xn = dx / std::max(1.0, scale);
+    const double yn = dy / std::max(1.0, scale);
+    return coefficients[0]
+        + coefficients[1] * xn
+        + coefficients[2] * yn
+        + coefficients[3] * xn * xn
+        + coefficients[4] * xn * yn
+        + coefficients[5] * yn * yn;
+}
+
+SpotRepairOutput repairLocalCircularSpots(const ZygoGrid& grid,
+                                          const std::vector<double>& input,
+                                          const ProcessingParameters& parameters,
+                                          const CancelCallback& cancelled) {
+    SpotRepairOutput result;
+    result.values = input;
+    if (!parameters.enableLocalSpotRepair || parameters.localSpotRegions.empty()) return result;
+
+    const double strength = std::clamp(parameters.spotRepairStrength, 0.0, 1.0);
+    const int iterations = std::clamp(parameters.spotHarmonicIterations, 20, 2000);
+    for (const SpotRegion& region : parameters.localSpotRegions) {
+        checkCancelled(cancelled);
+        const double centerX = region.x - grid.x0;
+        const double centerY = region.y - grid.y0;
+        const double radius = std::clamp(region.radius, 2.0, 120.0);
+        if (centerX + radius < 0.0 || centerX - radius >= grid.width
+            || centerY + radius < 0.0 || centerY - radius >= grid.height) {
+            ++result.skipped;
+            continue;
+        }
+
+        std::array<double, 6> coefficients{};
+        if (!fitSpotAnnularBackground(
+                grid, result.values, centerX, centerY, radius,
+                parameters.spotBlendWidthPixels, coefficients, cancelled)) {
+            ++result.skipped;
+            continue;
+        }
+
+        const double outer = radius + 2.0;
+        const int x0 = std::max(0, static_cast<int>(std::floor(centerX - outer)));
+        const int x1 = std::min(grid.width - 1, static_cast<int>(std::ceil(centerX + outer)));
+        const int y0 = std::max(0, static_cast<int>(std::floor(centerY - outer)));
+        const int y1 = std::min(grid.height - 1, static_cast<int>(std::ceil(centerY + outer)));
+        const int boxWidth = x1 - x0 + 1;
+        const int boxHeight = y1 - y0 + 1;
+        if (boxWidth < 3 || boxHeight < 3) {
+            ++result.skipped;
+            continue;
+        }
+
+        std::vector<double> localResidual(static_cast<std::size_t>(boxWidth * boxHeight), 0.0);
+        std::vector<std::uint8_t> hole(static_cast<std::size_t>(boxWidth * boxHeight), 0);
+        std::vector<std::uint8_t> usable(static_cast<std::size_t>(boxWidth * boxHeight), 0);
+        const double fitScale = radius + std::max(8.0, 0.85 * radius);
+        int holePoints = 0;
+        for (int yy = 0; yy < boxHeight; ++yy) {
+            const int y = y0 + yy;
+            for (int xx = 0; xx < boxWidth; ++xx) {
+                const int x = x0 + xx;
+                const int global = indexOf(x, y, grid.width);
+                const int local = indexOf(xx, yy, boxWidth);
+                if (!grid.valid[global] || !std::isfinite(result.values[static_cast<std::size_t>(global)])) continue;
+                usable[static_cast<std::size_t>(local)] = 1;
+                const double dx = x - centerX;
+                const double dy = y - centerY;
+                const double background = evaluateSpotBackground(coefficients, dx, dy, fitScale);
+                localResidual[static_cast<std::size_t>(local)] =
+                    result.values[static_cast<std::size_t>(global)] - background;
+                if (std::hypot(dx, dy) <= radius) {
+                    hole[static_cast<std::size_t>(local)] = 1;
+                    localResidual[static_cast<std::size_t>(local)] = 0.0;
+                    ++holePoints;
+                }
+            }
+        }
+        if (holePoints < 8) {
+            ++result.skipped;
+            continue;
+        }
+
+        // Harmonic interpolation of the residual relative to the robust local
+        // quadratic background. Boundary samples stay fixed; only the marked
+        // circular interior is relaxed. Red-black Gauss-Seidel converges fast
+        // for these small regions and avoids introducing a flat disk.
+        for (int iteration = 0; iteration < iterations; ++iteration) {
+            if ((iteration & 31) == 0) checkCancelled(cancelled);
+            double maximumChange = 0.0;
+            for (int parity = 0; parity < 2; ++parity) {
+                for (int yy = 1; yy + 1 < boxHeight; ++yy) {
+                    for (int xx = 1; xx + 1 < boxWidth; ++xx) {
+                        if (((xx + yy) & 1) != parity) continue;
+                        const int local = indexOf(xx, yy, boxWidth);
+                        if (!hole[static_cast<std::size_t>(local)]
+                            || !usable[static_cast<std::size_t>(local)]) continue;
+                        double sum = 0.0;
+                        int count = 0;
+                        const int neighbors[4] = {
+                            indexOf(xx - 1, yy, boxWidth),
+                            indexOf(xx + 1, yy, boxWidth),
+                            indexOf(xx, yy - 1, boxWidth),
+                            indexOf(xx, yy + 1, boxWidth)};
+                        for (const int neighbor : neighbors) {
+                            if (!usable[static_cast<std::size_t>(neighbor)]) continue;
+                            sum += localResidual[static_cast<std::size_t>(neighbor)];
+                            ++count;
+                        }
+                        if (count == 0) continue;
+                        const double updated = sum / count;
+                        maximumChange = std::max(maximumChange,
+                            std::abs(updated - localResidual[static_cast<std::size_t>(local)]));
+                        localResidual[static_cast<std::size_t>(local)] = updated;
+                    }
+                }
+            }
+            if (maximumChange < 1e-12) break;
+        }
+
+        const double blendWidth = std::clamp(
+            parameters.spotBlendWidthPixels, 0.0, std::max(0.0, radius - 0.5));
+        const double fullRepairRadius = std::max(0.0, radius - blendWidth);
+        for (int yy = 0; yy < boxHeight; ++yy) {
+            const int y = y0 + yy;
+            for (int xx = 0; xx < boxWidth; ++xx) {
+                const int x = x0 + xx;
+                const int global = indexOf(x, y, grid.width);
+                const int local = indexOf(xx, yy, boxWidth);
+                if (!hole[static_cast<std::size_t>(local)]
+                    || !usable[static_cast<std::size_t>(local)]) continue;
+                const double dx = x - centerX;
+                const double dy = y - centerY;
+                const double distance = std::hypot(dx, dy);
+                double blend = strength;
+                if (blendWidth > 0.0 && distance > fullRepairRadius) {
+                    blend *= smoothstep((radius - distance) / blendWidth);
+                }
+                const double background = evaluateSpotBackground(coefficients, dx, dy, fitScale);
+                const double repaired = background + localResidual[static_cast<std::size_t>(local)];
+                result.values[static_cast<std::size_t>(global)] =
+                    (1.0 - blend) * result.values[static_cast<std::size_t>(global)]
+                    + blend * repaired;
+            }
+        }
+        ++result.repaired;
+    }
+    return result;
+}
+
 std::vector<double> preserveLowOrderRemoval(const ZygoGrid& grid,
                                             const std::vector<double>& originalResidual,
                                             const std::vector<double>& filteredResidual,
@@ -2180,6 +2817,256 @@ double calibrateNarrowBandThreshold(const ZygoGrid& source,
     return std::clamp(scores[index], 1.0, 6.0);
 }
 
+struct SpotIntegralImage {
+    int stride = 0;
+    std::vector<double> sum;
+    std::vector<double> weight;
+};
+
+SpotIntegralImage makeSpotIntegralImage(const ZygoGrid& grid,
+                                        const std::vector<double>& input,
+                                        const CancelCallback& cancelled) {
+    SpotIntegralImage integral;
+    integral.stride = grid.width + 1;
+    const std::size_t size = static_cast<std::size_t>(grid.width + 1) * (grid.height + 1);
+    integral.sum.assign(size, 0.0);
+    integral.weight.assign(size, 0.0);
+    for (int y = 0; y < grid.height; ++y) {
+        if ((y & 127) == 0) checkCancelled(cancelled);
+        double rowSum = 0.0;
+        double rowWeight = 0.0;
+        for (int x = 0; x < grid.width; ++x) {
+            const int k = indexOf(x, y, grid.width);
+            if (grid.valid[static_cast<std::size_t>(k)]
+                && std::isfinite(input[static_cast<std::size_t>(k)])) {
+                rowSum += input[static_cast<std::size_t>(k)];
+                rowWeight += 1.0;
+            }
+            const std::size_t q = static_cast<std::size_t>(y + 1) * integral.stride + (x + 1);
+            const std::size_t above = static_cast<std::size_t>(y) * integral.stride + (x + 1);
+            integral.sum[q] = integral.sum[above] + rowSum;
+            integral.weight[q] = integral.weight[above] + rowWeight;
+        }
+    }
+    return integral;
+}
+
+double integralRectangle(const std::vector<double>& integral,
+                         int stride,
+                         int x0,
+                         int y0,
+                         int x1,
+                         int y1) {
+    const std::size_t a = static_cast<std::size_t>(y0) * stride + x0;
+    const std::size_t b = static_cast<std::size_t>(y0) * stride + x1;
+    const std::size_t c = static_cast<std::size_t>(y1) * stride + x0;
+    const std::size_t d = static_cast<std::size_t>(y1) * stride + x1;
+    return integral[d] - integral[b] - integral[c] + integral[a];
+}
+
+std::vector<double> maskedBoxMean(const ZygoGrid& grid,
+                                  const SpotIntegralImage& integral,
+                                  int radius,
+                                  const CancelCallback& cancelled) {
+    const std::size_t count = static_cast<std::size_t>(grid.width) * grid.height;
+    std::vector<double> output(count, std::numeric_limits<double>::quiet_NaN());
+    radius = std::max(1, radius);
+    for (int y = 0; y < grid.height; ++y) {
+        if ((y & 127) == 0) checkCancelled(cancelled);
+        const int y0 = std::max(0, y - radius);
+        const int y1 = std::min(grid.height, y + radius + 1);
+        for (int x = 0; x < grid.width; ++x) {
+            const int k = indexOf(x, y, grid.width);
+            if (!grid.valid[static_cast<std::size_t>(k)]) continue;
+            const int x0 = std::max(0, x - radius);
+            const int x1 = std::min(grid.width, x + radius + 1);
+            const double weight = integralRectangle(
+                integral.weight, integral.stride, x0, y0, x1, y1);
+            const double area = static_cast<double>((x1 - x0) * (y1 - y0));
+            if (weight < 0.55 * area) continue;
+            const double sum = integralRectangle(
+                integral.sum, integral.stride, x0, y0, x1, y1);
+            output[static_cast<std::size_t>(k)] = sum / std::max(1.0, weight);
+        }
+    }
+    return output;
+}
+
+double spotRadialSymmetryScore(const ZygoGrid& grid,
+                               const std::vector<double>& input,
+                               double centerX,
+                               double centerY,
+                               double candidateRadius) {
+    const int radius = std::clamp(
+        static_cast<int>(std::ceil(std::max(7.0, 1.8 * candidateRadius))), 7, 90);
+    const int x0 = std::max(0, static_cast<int>(std::floor(centerX - radius)));
+    const int x1 = std::min(grid.width - 1, static_cast<int>(std::ceil(centerX + radius)));
+    const int y0 = std::max(0, static_cast<int>(std::floor(centerY - radius)));
+    const int y1 = std::min(grid.height - 1, static_cast<int>(std::ceil(centerY + radius)));
+    std::vector<double> outer;
+    int validInside = 0;
+    int totalInside = 0;
+    for (int y = y0; y <= y1; ++y) {
+        for (int x = x0; x <= x1; ++x) {
+            const double distance = std::hypot(x - centerX, y - centerY);
+            if (distance > radius) continue;
+            ++totalInside;
+            const int k = indexOf(x, y, grid.width);
+            if (!grid.valid[static_cast<std::size_t>(k)]
+                || !std::isfinite(input[static_cast<std::size_t>(k)])) continue;
+            ++validInside;
+            if (distance >= 0.72 * radius) outer.push_back(input[static_cast<std::size_t>(k)]);
+        }
+    }
+    if (totalInside <= 0 || validInside < 0.68 * totalInside || outer.size() < 16U) return 0.0;
+    const double baseline = median(std::move(outer));
+    std::vector<double> radialSum(static_cast<std::size_t>(radius + 1), 0.0);
+    std::vector<int> radialCount(static_cast<std::size_t>(radius + 1), 0);
+    double totalEnergy = 0.0;
+    for (int y = y0; y <= y1; ++y) {
+        for (int x = x0; x <= x1; ++x) {
+            const double distance = std::hypot(x - centerX, y - centerY);
+            if (distance > radius) continue;
+            const int k = indexOf(x, y, grid.width);
+            if (!grid.valid[static_cast<std::size_t>(k)]
+                || !std::isfinite(input[static_cast<std::size_t>(k)])) continue;
+            const int bin = std::clamp(static_cast<int>(std::floor(distance)), 0, radius);
+            const double value = input[static_cast<std::size_t>(k)] - baseline;
+            radialSum[static_cast<std::size_t>(bin)] += value;
+            ++radialCount[static_cast<std::size_t>(bin)];
+            totalEnergy += value * value;
+        }
+    }
+    if (totalEnergy <= 1e-30) return 0.0;
+    double radialEnergy = 0.0;
+    for (int r = 0; r <= radius; ++r) {
+        const int count = radialCount[static_cast<std::size_t>(r)];
+        if (count <= 0) continue;
+        const double mean = radialSum[static_cast<std::size_t>(r)] / count;
+        radialEnergy += count * mean * mean;
+    }
+    return std::clamp(radialEnergy / totalEnergy, 0.0, 1.0);
+}
+
+struct AutomaticSpotCandidate {
+    double x = 0.0;
+    double y = 0.0;
+    double radius = 0.0;
+    double score = 0.0;
+};
+
+std::vector<SpotRegion> detectCircularSpotsInternal(
+    const ZygoGrid& grid,
+    const std::vector<double>& input,
+    const SpotDetectionParameters& parameters,
+    const ProgressCallback& progress,
+    const LogCallback& log,
+    const CancelCallback& cancelled) {
+    if (input.size() != grid.z.size()) {
+        throw std::runtime_error("spot detection input size does not match grid");
+    }
+    const int minimumRadius = std::clamp(parameters.minimumRadiusPixels, 2, 80);
+    const int maximumRadius = std::clamp(parameters.maximumRadiusPixels, minimumRadius, 120);
+    const double thresholdSigma = std::clamp(parameters.thresholdSigma, 1.5, 12.0);
+    const double minimumSymmetry = std::clamp(parameters.minimumRadialSymmetry, 0.0, 0.95);
+    const int maximumCount = std::clamp(parameters.maximumCount, 1, 2000);
+    const double padding = std::clamp(parameters.radiusPaddingPixels, 0.0, 24.0);
+
+    emitProgress(progress, 3, "building spot detector");
+    const SpotIntegralImage integral = makeSpotIntegralImage(grid, input, cancelled);
+    constexpr int scaleCount = 6;
+    const double scaleMinimum = std::max(1.0, minimumRadius / 2.2);
+    const double scaleMaximum = std::max(scaleMinimum, maximumRadius / 2.2);
+    std::vector<AutomaticSpotCandidate> candidates;
+
+    for (int scaleIndex = 0; scaleIndex < scaleCount; ++scaleIndex) {
+        checkCancelled(cancelled);
+        const double t = scaleCount > 1
+            ? scaleIndex / static_cast<double>(scaleCount - 1) : 0.0;
+        const double scale = scaleMinimum * std::pow(scaleMaximum / scaleMinimum, t);
+        const int narrowRadius = std::max(1, static_cast<int>(std::lround(1.15 * scale)));
+        const int broadRadius = std::max(narrowRadius + 1,
+            static_cast<int>(std::lround(2.25 * scale)));
+        const std::vector<double> narrow = maskedBoxMean(grid, integral, narrowRadius, cancelled);
+        const std::vector<double> broad = maskedBoxMean(grid, integral, broadRadius, cancelled);
+        std::vector<double> dog(input.size(), std::numeric_limits<double>::quiet_NaN());
+        std::vector<double> finite;
+        finite.reserve(input.size() / 2);
+        for (std::size_t k = 0; k < input.size(); ++k) {
+            if (grid.valid[k] && std::isfinite(narrow[k]) && std::isfinite(broad[k])) {
+                dog[k] = narrow[k] - broad[k];
+                finite.push_back(dog[k]);
+            }
+        }
+        if (finite.size() < 64U) continue;
+        const double center = median(finite);
+        for (double& value : finite) value = std::abs(value - center);
+        const double sigma = 1.4826 * median(std::move(finite)) + 1e-30;
+        const double candidateRadius = std::clamp(2.2 * scale + padding,
+            static_cast<double>(minimumRadius), static_cast<double>(maximumRadius));
+
+        for (int y = 1; y + 1 < grid.height; ++y) {
+            if ((y & 127) == 0) checkCancelled(cancelled);
+            for (int x = 1; x + 1 < grid.width; ++x) {
+                const int k = indexOf(x, y, grid.width);
+                if (!grid.valid[static_cast<std::size_t>(k)]
+                    || !std::isfinite(dog[static_cast<std::size_t>(k)])) continue;
+                const double normalized = std::abs(dog[static_cast<std::size_t>(k)] - center) / sigma;
+                if (normalized < thresholdSigma) continue;
+                bool localMaximum = true;
+                for (int dy = -1; dy <= 1 && localMaximum; ++dy) {
+                    for (int dx = -1; dx <= 1; ++dx) {
+                        if (dx == 0 && dy == 0) continue;
+                        const int q = indexOf(x + dx, y + dy, grid.width);
+                        if (!std::isfinite(dog[static_cast<std::size_t>(q)])) continue;
+                        const double other = std::abs(dog[static_cast<std::size_t>(q)] - center) / sigma;
+                        if (other > normalized) {
+                            localMaximum = false;
+                            break;
+                        }
+                    }
+                }
+                if (!localMaximum) continue;
+                const double symmetry = spotRadialSymmetryScore(
+                    grid, input, x, y, candidateRadius);
+                if (symmetry < minimumSymmetry) continue;
+                candidates.push_back({static_cast<double>(x), static_cast<double>(y),
+                    candidateRadius, normalized * (0.5 + symmetry)});
+            }
+        }
+        emitProgress(progress, 10 + 13 * (scaleIndex + 1), "detecting circular spots");
+    }
+
+    std::sort(candidates.begin(), candidates.end(),
+              [](const AutomaticSpotCandidate& a, const AutomaticSpotCandidate& b) {
+                  return a.score > b.score;
+              });
+    std::vector<SpotRegion> detected;
+    for (const AutomaticSpotCandidate& candidate : candidates) {
+        bool merged = false;
+        for (SpotRegion& region : detected) {
+            const double distance = std::hypot(
+                candidate.x - (region.x - grid.x0),
+                candidate.y - (region.y - grid.y0));
+            if (distance <= 0.62 * (candidate.radius + region.radius)) {
+                region.radius = std::min<double>(maximumRadius,
+                    std::max(region.radius, distance + candidate.radius));
+                merged = true;
+                break;
+            }
+        }
+        if (!merged) {
+            detected.push_back({candidate.x + grid.x0,
+                                candidate.y + grid.y0,
+                                candidate.radius});
+            if (static_cast<int>(detected.size()) >= maximumCount) break;
+        }
+    }
+    emitProgress(progress, 100, "circular-spot detection completed");
+    emitLog(log, "Automatic circular-spot candidates: " + std::to_string(detected.size()));
+    return detected;
+}
+
 } // namespace
 
 DataSetResult buildPreviewDataSet(
@@ -2206,6 +3093,17 @@ DataSetResult buildPreviewDataSet(
         cancelled);
     emitProgress(progress, 100, "preview loaded");
     return result;
+}
+
+std::vector<SpotRegion> detectCircularSpots(
+    const ZygoGrid& grid,
+    const std::vector<double>& residual,
+    const SpotDetectionParameters& parameters,
+    ProgressCallback progress,
+    LogCallback log,
+    CancelCallback cancelled) {
+    return detectCircularSpotsInternal(
+        grid, residual, parameters, progress, log, cancelled);
 }
 
 ArtifactAnalysisResult analyzeArtifacts(
@@ -2322,12 +3220,62 @@ ProcessingResult processSingle(
         || request.parameters.stftStride > request.parameters.stftPatch) {
         throw std::runtime_error("local FFT stride is invalid");
     }
+    if (request.parameters.enableLocalFrftAssist) {
+        if (request.parameters.frftProfileSamples < 32
+            || request.parameters.frftProfileSamples > 128) {
+            throw std::runtime_error("FrFT profile samples must be in the range 32..128");
+        }
+        if (request.parameters.frftAlphaStep <= 0.0
+            || request.parameters.frftAlphaMax < request.parameters.frftAlphaMin) {
+            throw std::runtime_error("FrFT alpha scan range is invalid");
+        }
+    }
+    if (request.parameters.enableLocalSpotRepair) {
+        if (request.parameters.spotBlendWidthPixels < 0.0
+            || request.parameters.spotBlendWidthPixels > 40.0) {
+            throw std::runtime_error("spot blend width must be in the range 0..40 pixels");
+        }
+        if (request.parameters.spotRepairStrength < 0.0
+            || request.parameters.spotRepairStrength > 1.0) {
+            throw std::runtime_error("spot repair strength must be in the range 0..1");
+        }
+        for (const SpotRegion& region : request.parameters.localSpotRegions) {
+            if (!std::isfinite(region.x) || !std::isfinite(region.y)
+                || !std::isfinite(region.radius)
+                || region.radius < 2.0 || region.radius > 120.0) {
+                throw std::runtime_error("spot region coordinates/radius are invalid");
+            }
+        }
+    }
 
     emitProgress(progress, 2, "reading target XYZ");
-    ZygoGrid target = readZygoXYZ(request.targetPath);
+    ZygoGrid originalTarget = readZygoXYZ(request.targetPath);
+    ZygoGrid target = originalTarget;
     emitLog(log, "Target: " + std::to_string(target.width) + " x " + std::to_string(target.height));
+    const bool temporarilyMaskSpots = request.parameters.enableLocalSpotRepair
+        && request.parameters.spotMaskAsNoData
+        && !request.parameters.localSpotRegions.empty();
+    if (temporarilyMaskSpots) {
+        const int masked = applyCircularSpotMask(
+            target, request.parameters.localSpotRegions, cancelled);
+        emitLog(log, "Local circular spots temporarily excluded from analysis: "
+                     + std::to_string(masked)
+                     + " pixels. They will be interpolated and restored before output.");
+    }
     emitProgress(progress, 8, "removing quadratic figure");
     Detrended targetDetrended = removeQuadratic(target, cancelled);
+
+    // Build the before/after display detrending from the clean trend estimated on
+    // the analysis grid, but preserve the original spot samples in the before view.
+    // This lets users see what was replaced while the final grid remains complete.
+    Detrended displayDetrended = targetDetrended;
+    for (std::size_t k = 0; k < displayDetrended.residual.size(); ++k) {
+        if (originalTarget.valid[k] && std::isfinite(originalTarget.z[k])) {
+            displayDetrended.residual[k] = originalTarget.z[k] - displayDetrended.trend[k];
+        } else {
+            displayDetrended.residual[k] = 0.0;
+        }
+    }
 
     ProcessingResult result;
     ProcessingParameters parameters = request.parameters;
@@ -2413,6 +3361,12 @@ ProcessingResult processSingle(
         emitLog(log, std::string("Deep coherent band suppression: ")
                      + (parameters.deepCoherentSuppression ? "enabled" : "disabled")
                      + ", floor max " + std::to_string(parameters.coherentFloorMaxDb) + " dB");
+        emitLog(log, std::string("Local FrFT chirp assistance: ")
+                     + (parameters.enableLocalFrftAssist ? "enabled" : "disabled")
+                     + ", alpha " + std::to_string(parameters.frftAlphaMin)
+                     + ".." + std::to_string(parameters.frftAlphaMax)
+                     + ", minimum concentration gain "
+                     + std::to_string(parameters.frftMinimumConcentrationGainDb) + " dB");
         const int aperture = std::min(target.width, target.height);
         const int basePatch = adjustedPowerOfTwoPatch(parameters.stftPatch, aperture);
         const double strideFraction = parameters.stftStride
@@ -2443,8 +3397,18 @@ ProcessingResult processSingle(
                 parameters.coherentFloorMaxDb * 0.85,
                 parameters.coherentFloorScale,
                 parameters.coherentAngularThresholdDb,
+                parameters.enableLocalFrftAssist,
+                parameters.frftProfileSamples,
+                parameters.frftAlphaMin,
+                parameters.frftAlphaMax,
+                parameters.frftAlphaStep,
+                parameters.frftMinimumConcentrationGainDb,
+                parameters.frftMaximumBandExpansion,
+                parameters.frftDirectionHalfWidthDegrees,
+                parameters.frftFloorMaxDb * 0.85,
+                parameters.frftFloorScale,
                 54, 64, "coarse-scale local periodic/ring filtering",
-                progress, cancelled);
+                progress, log, cancelled);
         }
 
         const int passes = std::clamp(parameters.localPasses, 1, 3);
@@ -2468,34 +3432,93 @@ ProcessingResult processSingle(
                 parameters.coherentFloorMaxDb,
                 parameters.coherentFloorScale,
                 parameters.coherentAngularThresholdDb,
+                parameters.enableLocalFrftAssist,
+                parameters.frftProfileSamples,
+                parameters.frftAlphaMin,
+                parameters.frftAlphaMax,
+                parameters.frftAlphaStep,
+                parameters.frftMinimumConcentrationGainDb,
+                parameters.frftMaximumBandExpansion,
+                parameters.frftDirectionHalfWidthDegrees,
+                parameters.frftFloorMaxDb,
+                parameters.frftFloorScale,
                 begin, end,
-                "iterative local periodic/ring filtering", progress, cancelled);
+                "iterative local periodic/ring filtering", progress, log, cancelled);
         }
     } else {
         emitLog(log, "Local periodic/ring stage skipped.");
     }
 
+    const std::vector<double> afterLocalPeriodic = finalResidual;
+
+    // Preserve low-order figure on the analysis grid before filling the marked
+    // circles. This prevents the synthetic interpolated samples from influencing
+    // piston/tilt/power/astigmatism restoration.
+    std::vector<double> afterLowOrder = afterLocalPeriodic;
     if (parameters.preserveLowOrderFigure) {
         emitProgress(progress, 77, "preserving low-order figure terms");
-        finalResidual = preserveLowOrderRemoval(
-            target, targetDetrended.residual, finalResidual, cancelled);
+        afterLowOrder = preserveLowOrderRemoval(
+            target, targetDetrended.residual, afterLowOrder, cancelled);
         emitLog(log, "Low-order preservation enabled: piston, tilt, power and astigmatism are restored.");
     }
 
-    emitProgress(progress, 78, "calculating metrics and spectra");
+    // User-marked circular spots are always interpolated before output. When
+    // spotMaskAsNoData is true they were only masked temporarily during analysis;
+    // originalTarget restores their valid-mask status for repair and export.
+    std::vector<double> afterSpotRepair = afterLowOrder;
+    if (parameters.enableLocalSpotRepair
+        && !parameters.localSpotRegions.empty()) {
+        emitProgress(progress, 78, "interpolating marked local circular spots");
+        const SpotRepairOutput spotRepair = repairLocalCircularSpots(
+            originalTarget, afterLowOrder, parameters, cancelled);
+        afterSpotRepair = spotRepair.values;
+        finalResidual = afterSpotRepair;
+        emitLog(log, "Local circular-spot interpolation: "
+                     + std::to_string(spotRepair.repaired) + " repaired, "
+                     + std::to_string(spotRepair.skipped) + " skipped."
+                     + (temporarilyMaskSpots
+                        ? " Temporary analysis masks were restored."
+                        : ""));
+    } else {
+        finalResidual = afterLowOrder;
+        emitLog(log, "Local circular-spot interpolation stage skipped.");
+    }
+
+    emitProgress(progress, 80, "calculating metrics and spectra");
     result.data = makeResult(
         std::filesystem::u8path(request.targetPath).stem().u8string(),
-        std::move(target),
-        targetDetrended,
+        std::move(originalTarget),
+        displayDetrended,
         std::move(finalResidual),
         parameters.radialPsdSize,
         cancelled);
     result.data.removedGlobalRing.assign(result.data.removed.size(), 0.0);
     result.data.removedLocalPeriodic.assign(result.data.removed.size(), 0.0);
+    result.data.removedLocalSpots.assign(result.data.removed.size(), 0.0);
     for (std::size_t k = 0; k < result.data.removed.size(); ++k) {
         if (!result.data.grid.valid[k]) continue;
         result.data.removedGlobalRing[k] = targetDetrended.residual[k] - afterRing[k];
-        result.data.removedLocalPeriodic[k] = afterRing[k] - result.data.residualAfter[k];
+        result.data.removedLocalPeriodic[k] = afterRing[k] - afterLocalPeriodic[k];
+
+        // Show the actual user-marked spot content replaced by interpolation.
+        // Outside marked circles this component stays zero. In temporary-mask
+        // mode we compare the original measured residual with the final fill,
+        // rather than showing the artificial zero used during analysis.
+        const int x = static_cast<int>(k % static_cast<std::size_t>(result.data.grid.width));
+        const int y = static_cast<int>(k / static_cast<std::size_t>(result.data.grid.width));
+        bool insideMarkedSpot = false;
+        for (const SpotRegion& region : parameters.localSpotRegions) {
+            const double cx = region.x - result.data.grid.x0;
+            const double cy = region.y - result.data.grid.y0;
+            if (std::hypot(x - cx, y - cy) <= region.radius) {
+                insideMarkedSpot = true;
+                break;
+            }
+        }
+        if (insideMarkedSpot) {
+            result.data.removedLocalSpots[k] =
+                displayDetrended.residual[k] - afterSpotRepair[k];
+        }
     }
 
     emitProgress(progress, 92, "writing filtered XYZ");
@@ -2571,8 +3594,19 @@ BatchResult processBatch(const BatchRequest& request,
         request.parameters.coherentFloorMaxDb,
         request.parameters.coherentFloorScale,
         request.parameters.coherentAngularThresholdDb,
+        request.parameters.enableLocalFrftAssist,
+        request.parameters.frftProfileSamples,
+        request.parameters.frftAlphaMin,
+        request.parameters.frftAlphaMax,
+        request.parameters.frftAlphaStep,
+        request.parameters.frftMinimumConcentrationGainDb,
+        request.parameters.frftMaximumBandExpansion,
+        request.parameters.frftDirectionHalfWidthDegrees,
+        request.parameters.frftFloorMaxDb,
+        request.parameters.frftFloorScale,
         38, 65, "filtering 1003",
         progress,
+        log,
         cancelled);
 
     emitProgress(progress, 68, "filtering MyData rings");

@@ -4,6 +4,8 @@
 
 #include <QWidget>
 
+#include <functional>
+
 class QCheckBox;
 class QComboBox;
 class QLabel;
@@ -19,13 +21,20 @@ public:
     void setResult(const ProcessingResultPtr& owner,
                    const interferometer::DataSetResult* result);
     void setPreview(const PreviewResultPtr& preview);
+    using SpotMarkerEditedCallback = std::function<void(int, double, double, double)>;
+    using SpotMarkerRemovedCallback = std::function<void(int)>;
+    void setSpotMarkers(const std::vector<interferometer::SpotRegion>& markers);
+    void setSpotMarkerEditedCallback(SpotMarkerEditedCallback callback);
+    void setSpotMarkerRemovedCallback(SpotMarkerRemovedCallback callback);
 #endif
     void clearResult();
     bool saveSnapshot(const QString& fileName) const;
     bool hasResult() const noexcept;
+    void setSpotSelectionEnabled(bool enabled);
 
 signals:
     void statusMessage(const QString& message);
+    void spotClicked(double x, double y, int mouseButton, int keyboardModifiers);
 
 private slots:
     void refreshSurfaces();
@@ -39,6 +48,8 @@ private:
     ProcessingResultPtr owner_;
     PreviewResultPtr previewOwner_;
     const interferometer::DataSetResult* result_ = nullptr;
+    SpotMarkerEditedCallback spotMarkerEditedCallback_;
+    SpotMarkerRemovedCallback spotMarkerRemovedCallback_;
 #endif
     bool previewMode_ = false;
     QCheckBox* residualCheckBox_ = nullptr;

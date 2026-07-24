@@ -4,10 +4,13 @@
 
 #include <QMainWindow>
 
+#include <vector>
+
 class QCheckBox;
 class QCloseEvent;
 class QComboBox;
 class QDoubleSpinBox;
+class QDockWidget;
 class QLabel;
 class QLineEdit;
 class QPlainTextEdit;
@@ -20,6 +23,7 @@ class ProcessingWorker;
 class ArtifactAnalysisWorker;
 class PreviewWorker;
 class ResultTab;
+class QWidget;
 
 class MainWindow final : public QMainWindow {
     Q_OBJECT
@@ -48,9 +52,17 @@ private slots:
     void handlePreviewCancelled();
     void updateProgress(int value, const QString& message);
     void appendLog(const QString& message);
+    void handleSpotClicked(double x, double y, int mouseButton, int keyboardModifiers);
+    void handleSpotMarkerEdited(int index, double x, double y, double radius);
+    void handleSpotMarkerRemoved(int index);
+    void autoDetectSpotMarkers();
+    void undoSpotMarker();
+    void clearSpotMarkers();
+    void refreshSpotMarkers();
 
 private:
     void createInterface();
+    void applyDefaultDockLayout();
     QWidget* createFilePanel();
     QWidget* createParameterPanel();
     QWidget* createActionPanel();
@@ -74,6 +86,17 @@ private:
     QCheckBox* enableRingCheck_ = nullptr;
     QPushButton* analyzeButton_ = nullptr;
     QLabel* analysisStatusLabel_ = nullptr;
+    QLabel* parameterEditStatusLabel_ = nullptr;
+    QDockWidget* fileDock_ = nullptr;
+    QDockWidget* analysisDock_ = nullptr;
+    QDockWidget* localDock_ = nullptr;
+    QDockWidget* detectionDock_ = nullptr;
+    QDockWidget* ringDock_ = nullptr;
+    QDockWidget* spotDock_ = nullptr;
+    QDockWidget* actionDock_ = nullptr;
+    QWidget* parameterPanel_ = nullptr;
+    std::vector<QWidget*> parameterPanels_;
+    std::vector<QDockWidget*> toolDocks_;
 
     QLineEdit* localBandsEdit_ = nullptr;
     QCheckBox* customLocalBandsCheck_ = nullptr;
@@ -88,6 +111,34 @@ private:
     QCheckBox* deepCoherentSuppressionCheck_ = nullptr;
     QCheckBox* completeResidualBandsCheck_ = nullptr;
     QDoubleSpinBox* coherentFloorSpin_ = nullptr;
+    QCheckBox* localFrftCheck_ = nullptr;
+    QSpinBox* frftProfileSamplesSpin_ = nullptr;
+    QDoubleSpinBox* frftAlphaMinSpin_ = nullptr;
+    QDoubleSpinBox* frftAlphaMaxSpin_ = nullptr;
+    QDoubleSpinBox* frftAlphaStepSpin_ = nullptr;
+    QDoubleSpinBox* frftMinGainSpin_ = nullptr;
+    QDoubleSpinBox* frftBandExpansionSpin_ = nullptr;
+    QDoubleSpinBox* frftDirectionWidthSpin_ = nullptr;
+    QDoubleSpinBox* frftFloorSpin_ = nullptr;
+    QDoubleSpinBox* frftFloorScaleSpin_ = nullptr;
+
+    QCheckBox* enableSpotRepairCheck_ = nullptr;
+    QLineEdit* spotRegionsEdit_ = nullptr;
+    QComboBox* spotRepairModeCombo_ = nullptr;
+    QSpinBox* spotRadiusSpin_ = nullptr;
+    QPushButton* spotMarkButton_ = nullptr;
+    QPushButton* spotAutoDetectButton_ = nullptr;
+    QCheckBox* spotAutoDetectOnLoadCheck_ = nullptr;
+    QDoubleSpinBox* spotAutoThresholdSpin_ = nullptr;
+    QSpinBox* spotAutoMinRadiusSpin_ = nullptr;
+    QSpinBox* spotAutoMaxRadiusSpin_ = nullptr;
+    QDoubleSpinBox* spotAutoSymmetrySpin_ = nullptr;
+    QSpinBox* spotAutoMaximumCountSpin_ = nullptr;
+    QPushButton* spotUndoButton_ = nullptr;
+    QPushButton* spotClearButton_ = nullptr;
+    QDoubleSpinBox* spotBlendSpin_ = nullptr;
+    QDoubleSpinBox* spotStrengthSpin_ = nullptr;
+    QSpinBox* spotIterationsSpin_ = nullptr;
 
     QLineEdit* ringBandsEdit_ = nullptr;
     QCheckBox* customRingBandsCheck_ = nullptr;
